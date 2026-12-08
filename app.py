@@ -91,6 +91,14 @@ TOP_K_DEFAULT    = 20
 # no ML model or extra dependency involved.
 ISOLATE_PADDING  = 0.08                 # fraction of bbox size added as margin on each side
 ISOLATE_BG_COLOR = (128, 128, 128)      # neutral backdrop the cutout is composited onto
+# Padding to a square: CLIP only looks at a center square of each photo, so
+# without padding, wide pieces (bands, bracelets, long necklaces) lose both
+# ends. Each index remembers whether it was built padded, and searches embed
+# the query the same way for each index, so the two never need to match.
+#  - Drive index: stays unpadded (no rebuild of the 37k photos needed).
+#  - Website index: built padded from the next "Full website rebuild" on.
+#    Until then it keeps working exactly as before.
+WEBSITE_PAD_ON_REBUILD = True
 CHECKPOINT_EVERY = 20                   # save partial progress to Drive every N new photos
 
 # ── CSS — Serpentine brand palette ───────────────────────────────────────────
@@ -240,7 +248,7 @@ def embed_text(query: str):
     return feat.cpu().numpy().astype("float32")[0]
 
 
-def isolate_jewelry(pil_img: Image.Image) -> Image.Image:
+def isolate_jewelry(pil_img: Image.Image, pad: bool = False) -> Image.Image:
     """
     Crop tight to the jewelry and neutralize the backdrop, using a simple
     corner/border-color heuristic — no ML model, no extra dependencies, no
@@ -278,14 +286,25 @@ def isolate_jewelry(pil_img: Image.Image) -> Image.Image:
         threshold = 28  # empirically reasonable for clean studio backgrounds
         mask = dist > threshold
 
+        # Ignore a margin around the edges when finding the piece: screenshots
+        # and scans often have a frame, rounded card corners or a thin border
+        # there, which would otherwise count as "jewelry" and stop the crop
+        # from zooming in at all.
+        m = border * 3
+        if h > 4 * m and w > 4 * m:
+            mask[:m, :] = False; mask[-m:, :] = False
+            mask[:, :m] = False; mask[:, -m:] = False
+
         ys, xs = np.where(mask)
-        if len(xs) == 0 or len(ys) == 0:
+        if len(xs) < 50:
             # Nothing detected as different from the background — leave as-is
             # rather than risk cropping to an empty/garbage region.
             return pil_img
 
-        x0, x1 = xs.min(), xs.max()
-        y0, y1 = ys.min(), ys.max()
+        # Percentiles instead of min/max, so a few stray specks (dust, a
+        # reflection, a watermark corner) can't stretch the box to the edges.
+        x0, x1 = np.percentile(xs, [0.5, 99.5]).astype(int)
+        y0, y1 = np.percentile(ys, [0.5, 99.5]).astype(int)
         pad_x = int((x1 - x0) * ISOLATE_PADDING) + 1
         pad_y = int((y1 - y0) * ISOLATE_PADDING) + 1
         x0 = max(0, x0 - pad_x); x1 = min(w, x1 + pad_x)
@@ -296,15 +315,21 @@ def isolate_jewelry(pil_img: Image.Image) -> Image.Image:
         # Flatten background-ish pixels toward the neutral backdrop color so
         # residual white/off-white framing doesn't dominate the embedding.
         cropped[~crop_mask] = ISOLATE_BG_COLOR
-        return Image.fromarray(np.clip(cropped, 0, 255).astype("uint8"), "RGB")
+        out = Image.fromarray(np.clip(cropped, 0, 255).astype("uint8"), "RGB")
+        if pad:
+            side = max(out.size)
+            square = Image.new("RGB", (side, side), ISOLATE_BG_COLOR)
+            square.paste(out, ((side - out.width) // 2, (side - out.height) // 2))
+            out = square
+        return out
     except Exception:
         return pil_img
 
 
-def embed_image(pil_img: Image.Image):
+def embed_image(pil_img: Image.Image, pad: bool = False):
     import torch
     model, preprocess, _, device = load_clip()
-    isolated = isolate_jewelry(pil_img)
+    isolated = isolate_jewelry(pil_img, pad=pad)
     with torch.no_grad():
         tensor = preprocess(isolated).unsqueeze(0).to(device)
         feat = model.encode_image(tensor)
@@ -312,7 +337,7 @@ def embed_image(pil_img: Image.Image):
     return feat.cpu().numpy().astype("float32")[0]
 
 
-def embed_image_onmodel(pil_img: Image.Image, weight: float = 0.75):
+def embed_image_onmodel(pil_img: Image.Image, weight: float = 0.75, pad: bool = False):
     """
     Same as embed_image, but nudged toward "worn on a person" in CLIP
     space. A flat product photo and an on-model photo of the identical
@@ -324,7 +349,7 @@ def embed_image_onmodel(pil_img: Image.Image, weight: float = 0.75):
     toward that region of the embedding space while still keeping most
     of the weight on what the piece actually looks like.
     """
-    img_vec = embed_image(pil_img)
+    img_vec = embed_image(pil_img, pad=pad)
     text_vec = embed_text("worn on a person, on model, lifestyle photo, on a hand or neck")
     blended = weight * img_vec + (1 - weight) * text_vec
     return blended / np.linalg.norm(blended)
@@ -617,13 +642,92 @@ def search(index: dict, query_vec: np.ndarray, top_k: int) -> list[tuple]:
 
 
 # ── Website product descriptions (hybrid search) ──────────────────────────────
-@st.cache_resource(show_spinner=False)
+SHOP_PRODUCTS_URL = "https://serpentinejewels.com/products.json"
+
+
+def _strip_url(url: str) -> str:
+    """Drop the ?v=... version suffix Shopify adds, so the same photo always
+    has the same key even if Shopify bumps the version number."""
+    return url.split("?")[0]
+
+
+def _html_to_text(html: str) -> str:
+    text = re.sub(r"<br\s*/?>|</p>|</li>|</div>", " ", html or "", flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = text.replace("&nbsp;", " ").replace("&amp;", "&")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _fetch_live_products() -> list[dict]:
+    """
+    Pull every product straight from the live store (Shopify's public
+    products.json), so pieces added to the website after the bundled export
+    was made still get indexed. Raises if the store can't be reached.
+    """
+    records, page = [], 1
+    while page <= 20:  # 20 x 250 = 5,000 products, far more than the store has
+        data = None
+        for attempt in range(4):
+            try:
+                resp = requests.get(SHOP_PRODUCTS_URL,
+                                    params={"limit": 250, "page": page},
+                                    headers={"User-Agent": "SerpentineSearch/1.0"},
+                                    timeout=30)
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except Exception:
+                time.sleep(2 * (attempt + 1))
+        if data is None:
+            raise RuntimeError(f"couldn't load page {page} of the product list")
+        products = data.get("products", [])
+        if not products:
+            break
+        for p in products:
+            # Searchable text: title + type + tags + the spec lines, so words
+            # like "pavé", "three row" or "engagement band" can actually match.
+            desc = " ".join([
+                p.get("title", ""),
+                p.get("product_type", "") or "",
+                " ".join(p.get("tags", []) or []),
+                _html_to_text(p.get("body_html", "")),
+            ])
+            for img in p.get("images", []):
+                records.append({
+                    "handle":      p.get("handle", ""),
+                    "title":       p.get("title", ""),
+                    "image_url":   _strip_url(img["src"]),
+                    "position":    img.get("position", 0),
+                    "description": desc,
+                })
+        page += 1
+    return records
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_product_data():
-    """Load the bundled Shopify export (title/description/image_url per photo)."""
+    """
+    Website product photos to index: the live store merged with the bundled
+    export (serpentine_product_data.json). Live data wins where both have the
+    same photo; the bundled file is the fallback if the store can't be reached.
+    """
+    bundled = []
     path = os.path.join(os.path.dirname(__file__), PRODUCT_DATA_FILENAME)
-    with open(path, "r") as f:
-        data = json.load(f)
-    return data["images"]  # list of {handle, title, image_url, position, description}
+    if os.path.exists(path):
+        with open(path, "r") as f:
+            bundled = json.load(f)["images"]
+
+    try:
+        live = _fetch_live_products()
+    except Exception as e:
+        st.caption(f"⚠️ Couldn't read the live website product list ({e}) — "
+                   f"using the saved copy instead.")
+        live = []
+
+    merged = {}
+    for r in bundled + live:  # live comes last, so it overwrites bundled
+        merged[_strip_url(r["image_url"])] = r
+    return list(merged.values())
 
 
 def fetch_url_image_bytes(url: str, timeout: int = 20) -> bytes:
@@ -644,6 +748,8 @@ def load_website_index(service, folder_id: str):
         "ids":          [str(x) for x in data["urls"]],
         "names":        [str(x) for x in data["names"]],
         "descriptions": [str(x) for x in data["descriptions"]],
+        # Older index files were built before padding existed -> unpadded.
+        "padded":       bool(data["padded"]) if "padded" in data.files else False,
     }
 
 
@@ -655,7 +761,8 @@ def save_website_index(service, folder_id: str, index: dict):
              embeddings=index["embeddings"],
              urls=np.array(index["ids"]),
              names=np.array(index["names"]),
-             descriptions=np.array(index["descriptions"]))
+             descriptions=np.array(index["descriptions"]),
+             padded=np.array(bool(index.get("padded", False))))
     buf.seek(0)
     media = MediaIoBaseUpload(buf, mimetype="application/octet-stream")
 
@@ -695,10 +802,15 @@ def build_website_index(service, folder_id: str, progress_bar, existing_index=No
     model, preprocess, _, device = load_clip()
 
     records = load_product_data()
+    # Incremental updates must match how the existing index was built;
+    # a full rebuild uses the new (padded) setting.
+    pad = existing_index.get("padded", False) if existing_index is not None \
+        else WEBSITE_PAD_ON_REBUILD
 
     if existing_index is not None:
-        indexed_urls = set(existing_index["ids"])
-        new_records = [r for r in records if r["image_url"] not in indexed_urls]
+        indexed_urls = {_strip_url(u) for u in existing_index["ids"]}
+        new_records = [r for r in records
+                       if _strip_url(r["image_url"]) not in indexed_urls]
         existing_embs  = existing_index["embeddings"]
         existing_ids   = existing_index["ids"]
         existing_names = existing_index["names"]
@@ -723,7 +835,7 @@ def build_website_index(service, folder_id: str, progress_bar, existing_index=No
         try:
             raw = fetch_url_image_bytes(r["image_url"])
             pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            isolated = isolate_jewelry(pil)
+            isolated = isolate_jewelry(pil, pad=pad)
             with torch.no_grad():
                 tensor = preprocess(isolated).unsqueeze(0).to(device)
                 feat = model.encode_image(tensor)
@@ -738,6 +850,7 @@ def build_website_index(service, folder_id: str, progress_bar, existing_index=No
         if new_embeddings and (len(new_embeddings) % CHECKPOINT_EVERY == 0):
             partial = _merge_website_index(existing_embs, existing_ids, existing_names, existing_descs,
                                             new_embeddings, new_ids, new_names, new_descs)
+            partial["padded"] = pad
             try:
                 save_website_index(service, folder_id, partial)
                 st.caption(f"💾 Checkpoint saved — {len(partial['ids'])} website photos indexed so far.")
@@ -748,8 +861,10 @@ def build_website_index(service, folder_id: str, progress_bar, existing_index=No
     if not new_embeddings:
         return existing_index
 
-    return _merge_website_index(existing_embs, existing_ids, existing_names, existing_descs,
-                                 new_embeddings, new_ids, new_names, new_descs)
+    merged = _merge_website_index(existing_embs, existing_ids, existing_names, existing_descs,
+                                   new_embeddings, new_ids, new_names, new_descs)
+    merged["padded"] = pad
+    return merged
 
 
 def _keyword_overlap(query_text: str, description: str) -> float:
@@ -775,7 +890,8 @@ def _is_camera_roll_name(name: str) -> bool:
 
 def hybrid_search(drive_index, website_index, query_vec: np.ndarray,
                    query_text: str, top_k: int,
-                   prefer_onmodel: bool = False) -> list[dict]:
+                   prefer_onmodel: bool = False,
+                   web_query_vec: np.ndarray = None) -> list[dict]:
     """
     Merge Drive-only results (pure CLIP similarity) with website results
     (CLIP similarity boosted by literal keyword overlap against the human-
@@ -803,14 +919,23 @@ def hybrid_search(drive_index, website_index, query_vec: np.ndarray,
             })
 
     if website_index is not None and len(website_index["ids"]) > 0:
-        sims = website_index["embeddings"] @ query_vec
+        sims = website_index["embeddings"] @ (web_query_vec if web_query_vec is not None else query_vec)
         for i in range(len(website_index["ids"])):
             clip_score = float(sims[i])
-            kw = _keyword_overlap(query_text, website_index["descriptions"][i]) if query_text else 0.0
-            # Multiplicative boost: exact material/gem/style matches in the
-            # description float clearly relevant pieces to the top without
-            # letting keyword-only matches drown out visual similarity entirely.
-            final_score = clip_score * (1 + 0.6 * kw)
+            title = website_index["names"][i]
+            final_score = clip_score
+            if query_text:
+                # Match against the product title as well as the description --
+                # older index entries only stored the spec lines (e.g. "2.12TCW
+                # ..."), so typing a product's exact name used to get no boost.
+                kw       = _keyword_overlap(query_text, title + " " + website_index["descriptions"][i])
+                title_kw = _keyword_overlap(query_text, title)
+                final_score = clip_score * (1 + 0.4 * kw + 0.6 * title_kw)
+                # Typing the full product name should put that product first.
+                q_norm = " ".join(re.findall(r"\w+", query_text.lower()))
+                t_norm = " ".join(re.findall(r"\w+", title.lower()))
+                if q_norm and q_norm in t_norm:
+                    final_score += 0.5
             results.append({
                 "source": "web",
                 "id":     website_index["ids"][i],
@@ -1036,8 +1161,13 @@ if query_file:
     pil_img = Image.open(query_file).convert("RGB")
     st.image(pil_img, caption="Reference photo", width=200)
     with st.spinner("Finding similar pieces…"):
-        qvec = embed_image_onmodel(pil_img) if prefer_onmodel else embed_image(pil_img)
+        embed = embed_image_onmodel if prefer_onmodel else embed_image
+        # Embed the photo the same way each index was built.
+        qvec = embed(pil_img, pad=False)                        # Drive index
+        web_pad = bool(website_index and website_index.get("padded"))
+        web_qvec = embed(pil_img, pad=True) if web_pad else qvec  # website index
     results = hybrid_search(index, website_index, qvec, "", top_k,
+                             web_query_vec=web_qvec,
                              prefer_onmodel=prefer_onmodel)
     search_label = "Visually similar to your photo"
 
@@ -1069,7 +1199,7 @@ if results:
             except Exception:
                 st.markdown("_(preview unavailable)_")
             st.caption(f"{name[:28]}{'…' if len(name)>28 else ''}")
-            st.caption(f"Match: {r['score']:.0%}")
+            st.caption(f"Match: {min(r['score'], 1.0):.0%}")
             if r["source"] == "web":
                 st.caption("🌐 website photo")
             if raw is not None:
